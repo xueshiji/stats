@@ -31,6 +31,7 @@ public class LineChart: WidgetWrapper {
     private var colors: [SColor] = SColor.allCases.filter({ $0 != SColor.cluster })
     private var _value: Double = 0
     private var _pressureLevel: RAMPressure = .normal
+    private var zeroStreak: Int = 0
     
     private var historyNumbers: [KeyValue_p] = [
         KeyValue_t(key: "30", value: "30"),
@@ -148,19 +149,23 @@ public class LineChart: WidgetWrapper {
         
         var value: Double = 0
         var pressureLevel: RAMPressure = .normal
+        var colorState: SColor = .systemAccent
+        var chartWidth: CGFloat = 32
         self.queue.sync {
             value = self._value
             pressureLevel = self._pressureLevel
+            colorState = self.colorState
+            chartWidth = self.width
         }
         
-        var width = self.width + (Constants.Widget.margin.x*2)
+        var width = chartWidth + (Constants.Widget.margin.x*2)
         var x: CGFloat = 0
         let lineWidth = 1 / (NSScreen.main?.backingScaleFactor ?? 1)
         let offset = lineWidth / 2
-        var boxSize: CGSize = CGSize(width: self.width - (Constants.Widget.margin.x*2), height: self.frame.size.height)
+        var boxSize: CGSize = CGSize(width: chartWidth - (Constants.Widget.margin.x*2), height: self.frame.size.height)
         
         var color: NSColor = .controlAccentColor
-        switch self.colorState {
+        switch colorState {
         case .systemAccent: color = .controlAccentColor
         case .utilization: color = value.usageColor()
         case .pressure: color = pressureLevel.pressureColor()
@@ -170,7 +175,7 @@ public class LineChart: WidgetWrapper {
             } else {
                 color = (self.isDarkMode ? NSColor.white : NSColor.black)
             }
-        default: color = self.colorState.additional as? NSColor ?? .controlAccentColor
+        default: color = colorState.additional as? NSColor ?? .controlAccentColor
         }
         
         if self.labelState {
@@ -213,7 +218,7 @@ public class LineChart: WidgetWrapper {
         let box = NSBezierPath(roundedRect: NSRect(
             x: x+offset,
             y: offset,
-            width: self.width - offset*2,
+            width: chartWidth - offset*2,
             height: boxSize.height - (offset*2)
         ), xRadius: 2, yRadius: 2)
         
@@ -251,10 +256,18 @@ public class LineChart: WidgetWrapper {
     }
     
     public func setValue(_ newValue: Double) {
-        self.queue.sync {
+        let shouldRedraw = self.queue.sync { () -> Bool in
+            let wasAllZero = self._value == 0 && self.zeroStreak >= self.historyCount
             self._value = newValue
+            if newValue == 0 {
+                self.zeroStreak = min(self.zeroStreak + 1, self.historyCount + 1)
+            } else {
+                self.zeroStreak = 0
+            }
+            self.chart.addValue(newValue, notify: false)
+            return !(wasAllZero && newValue == 0)
         }
-        self.chart.addValue(newValue)
+        guard shouldRedraw else { return }
         DispatchQueue.main.async(execute: {
             self.needsDisplay = true
         })
@@ -264,7 +277,7 @@ public class LineChart: WidgetWrapper {
         let updated = self.queue.sync { () -> Bool in
             guard self._pressureLevel != newPressureLevel else { return false }
             self._pressureLevel = newPressureLevel
-            return true
+            return self.colorState == .pressure
         }
         guard updated else { return }
         DispatchQueue.main.async(execute: {
@@ -367,8 +380,11 @@ public class LineChart: WidgetWrapper {
     
     @objc private func toggleColor(_ sender: NSMenuItem) {
         guard let key = sender.representedObject as? String else { return }
-        self.colorState = SColor.fromString(key, defaultValue: self.colorState)
-        Store.shared.set(key: "\(self.title)_\(self.type.rawValue)_color", value: self.colorState.key)
+        let colorKey = self.queue.sync { () -> String in
+            self.colorState = SColor.fromString(key, defaultValue: self.colorState)
+            return self.colorState.key
+        }
+        Store.shared.set(key: "\(self.title)_\(self.type.rawValue)_color", value: colorKey)
         self.display()
     }
     
@@ -387,7 +403,10 @@ public class LineChart: WidgetWrapper {
     
     @objc private func toggleHistoryCount(_ sender: NSMenuItem) {
         guard let key = sender.representedObject as? String, let value = Int(key) else { return }
-        self.historyCount = value
+        self.queue.sync {
+            self.historyCount = value
+            self.zeroStreak = 0
+        }
         Store.shared.set(key: "\(self.title)_\(self.type.rawValue)_historyCount", value: value)
         self.chart.reinit(value)
         self.display()

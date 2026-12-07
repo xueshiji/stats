@@ -279,13 +279,16 @@ public class NetworkChart: WidgetWrapper {
     }
     
     public func setValue(upload: Double, download: Double) {
-        self.queue.sync {
+        let shouldRedraw = self.queue.sync { () -> Bool in
+            let wasAllZero = upload == 0 && download == 0 && self.points.allSatisfy { $0.0 == 0 && $0.1 == 0 }
             self.points.remove(at: 0)
             self.points.append((upload, download))
+            return !wasAllZero
         }
+        guard shouldRedraw else { return }
         DispatchQueue.main.async(execute: {
             if self.window?.isVisible ?? false {
-                self.display()
+                self.needsDisplay = true
             }
         })
     }

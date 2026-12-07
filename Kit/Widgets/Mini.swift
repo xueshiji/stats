@@ -97,12 +97,14 @@ public class Mini: WidgetWrapper {
         var colorZones: colorZones = (0.6, 0.8)
         var label: String = ""
         var suffix: String = ""
+        var colorState: SColor = .monochrome
         self.queue.sync {
             value = self._value
             pressureLevel = self._pressureLevel
             colorZones = self._colorZones
             label = self._label
             suffix = self._suffix
+            colorState = self.colorState
         }
         
         let valueSize: CGFloat = self.labelState ? 12 : 14
@@ -127,12 +129,12 @@ public class Mini: WidgetWrapper {
         }
         
         var color: NSColor = .controlAccentColor
-        switch self.colorState {
+        switch colorState {
         case .systemAccent: color = .controlAccentColor
         case .utilization: color = value.usageColor(zones: colorZones, reversed: self.title == "BAT")
         case .pressure: color = pressureLevel.pressureColor()
         case .monochrome: color = (self.isDarkMode ? NSColor.white : NSColor.black)
-        default: color = self.colorState.additional as? NSColor ?? .controlAccentColor
+        default: color = colorState.additional as? NSColor ?? .controlAccentColor
         }
         
         let stringAttributes = [
@@ -150,8 +152,18 @@ public class Mini: WidgetWrapper {
     public func setValue(_ newValue: Double) {
         let updated = self.queue.sync { () -> Bool in
             guard self._value != newValue else { return false }
+            let oldValue = self._value
             self._value = newValue
-            return true
+            let oldPercent = Int(oldValue.rounded(toPlaces: 2) * 100)
+            let newPercent = Int(newValue.rounded(toPlaces: 2) * 100)
+            if oldPercent != newPercent {
+                return true
+            }
+            if self.colorState == .utilization {
+                let reversed = self.title == "BAT"
+                return oldValue.usageColor(zones: self._colorZones, reversed: reversed) != newValue.usageColor(zones: self._colorZones, reversed: reversed)
+            }
+            return false
         }
         guard updated else { return }
         DispatchQueue.main.async(execute: {
@@ -163,7 +175,7 @@ public class Mini: WidgetWrapper {
         let updated = self.queue.sync { () -> Bool in
             guard self._pressureLevel != newPressureLevel else { return false }
             self._pressureLevel = newPressureLevel
-            return true
+            return self.colorState == .pressure
         }
         guard updated else { return }
         DispatchQueue.main.async(execute: {
@@ -238,8 +250,11 @@ public class Mini: WidgetWrapper {
     
     @objc private func toggleColor(_ sender: NSMenuItem) {
         guard let key = sender.representedObject as? String else { return }
-        self.colorState = SColor.fromString(key, defaultValue: self.colorState)
-        Store.shared.set(key: "\(self.title)_\(self.type.rawValue)_color", value: self.colorState.key)
+        let colorKey = self.queue.sync { () -> String in
+            self.colorState = SColor.fromString(key, defaultValue: self.colorState)
+            return self.colorState.key
+        }
+        Store.shared.set(key: "\(self.title)_\(self.type.rawValue)_color", value: colorKey)
         self.display()
     }
     

@@ -31,6 +31,11 @@ public class SpeedWidget: WidgetWrapper {
     
     private var _inputValue: Int64 = 0
     private var _outputValue: Int64 = 0
+    private var renderedInput: String = ""
+    private var renderedOutput: String = ""
+    private var renderedBase: DataSizeBase? = nil
+    private var renderedSpeedUnit: String = ""
+    private var renderedUnitsState: Bool? = nil
     private var inputValue: Int64 {
         get { self.queue.sync { self._inputValue } }
         set { self.queue.sync { self._inputValue = newValue } }
@@ -48,10 +53,19 @@ public class SpeedWidget: WidgetWrapper {
     private var iconColorView: NSPopUpButton? = nil
     private var displayModeView: NSPopUpButton? = nil
     
-    private var inputColor: (String) -> NSColor {{ state in
+    private struct RenderSnapshot {
+        let inputValue: Int64
+        let outputValue: Int64
+        let unitsState: Bool
+        let speedUnit: String
+        let inputText: String
+        let outputText: String
+    }
+    
+    private func inputColor(_ state: String, value: Int64) -> NSColor {
         if state == "none" { return .textColor }
         var color = self.monochromeState ? MonochromeColor.blue : (self.inputColorState.additional as? NSColor ?? NSColor.systemBlue)
-        if self.inputValue < 1024 {
+        if value < 1024 {
             if state == "transparent" {
                 color = .clear
             } else if state == "default" {
@@ -59,11 +73,11 @@ public class SpeedWidget: WidgetWrapper {
             }
         }
         return color
-    }}
-    private var outputColor: (String) -> NSColor {{ state in
+    }
+    private func outputColor(_ state: String, value: Int64) -> NSColor {
         if state == "none" { return .textColor }
         var color = self.monochromeState ? MonochromeColor.red : (self.outputColorState.additional as? NSColor ?? NSColor.red)
-        if self.outputValue < 1024 {
+        if value < 1024 {
             if state == "transparent" {
                 color = .clear
             } else if state == "default" {
@@ -71,7 +85,7 @@ public class SpeedWidget: WidgetWrapper {
             }
         }
         return color
-    }}
+    }
     
     private var valueAlignment: NSTextAlignment {
         get {
@@ -142,12 +156,42 @@ public class SpeedWidget: WidgetWrapper {
     public override func draw(_ dirtyRect: NSRect) {
         super.draw(dirtyRect)
         
+        let base = self.base
+        let speedUnit = self.speedUnit
+        let snapshot = self.queue.sync { () -> RenderSnapshot in
+            let unitsState = self.unitsState
+            let inputValue = self._inputValue
+            let outputValue = self._outputValue
+            let inputText: String
+            let outputText: String
+            if self.renderedBase == base && self.renderedSpeedUnit == speedUnit && self.renderedUnitsState == unitsState {
+                inputText = self.renderedInput
+                outputText = self.renderedOutput
+            } else {
+                inputText = Units(bytes: inputValue).getReadableSpeed(base: base, unit: speedUnit, omitUnits: !unitsState)
+                outputText = Units(bytes: outputValue).getReadableSpeed(base: base, unit: speedUnit, omitUnits: !unitsState)
+                self.renderedBase = base
+                self.renderedSpeedUnit = speedUnit
+                self.renderedUnitsState = unitsState
+                self.renderedInput = inputText
+                self.renderedOutput = outputText
+            }
+            return RenderSnapshot(
+                inputValue: inputValue,
+                outputValue: outputValue,
+                unitsState: unitsState,
+                speedUnit: speedUnit,
+                inputText: inputText,
+                outputText: outputText
+            )
+        }
+        
         var width: CGFloat = 0
         switch self.modeState {
         case "oneRow":
-            width = self.drawOneRow()
+            width = self.drawOneRow(snapshot)
         case "twoRows":
-            width = self.drawTwoRows()
+            width = self.drawTwoRows(snapshot)
         default:
             width = 0
         }
@@ -157,52 +201,28 @@ public class SpeedWidget: WidgetWrapper {
     
     // MARK: - one row
     
-    private func drawOneRow() -> CGFloat {
+    private func drawOneRow(_ snapshot: RenderSnapshot) -> CGFloat {
         var width: CGFloat = Constants.Widget.margin.x
         
-        if self.displayValueState.first == "i" {
-            width = self.drawRowItem(
-                initWidth: width,
-                symbol: self.symbols.input,
-                iconColor: self.inputColor(self.iconColorState),
-                value: self.inputValue,
-                valueColor: self.inputColor(self.valueColorState)
-            )
-        } else {
-            width = self.drawRowItem(
-                initWidth: width,
-                symbol: self.symbols.output,
-                iconColor: self.outputColor(self.iconColorState),
-                value: self.outputValue,
-                valueColor: self.outputColor(self.valueColorState)
-            )
-        }
+        width = self.drawRowItem(initWidth: width, isInput: self.displayValueState.first == "i", snapshot: snapshot)
         
         if self.displayValueState.count > 1 {
             width += Constants.Widget.spacing*3
-            if self.displayValueState.last == "i" {
-                width = self.drawRowItem(
-                    initWidth: width,
-                    symbol: self.symbols.input,
-                    iconColor: self.inputColor(self.iconColorState),
-                    value: self.inputValue,
-                    valueColor: self.inputColor(self.valueColorState)
-                )
-            } else {
-                width = self.drawRowItem(
-                    initWidth: width,
-                    symbol: self.symbols.output,
-                    iconColor: self.outputColor(self.iconColorState),
-                    value: self.outputValue,
-                    valueColor: self.outputColor(self.valueColorState)
-                )
-            }
+            width = self.drawRowItem(initWidth: width, isInput: self.displayValueState.last == "i", snapshot: snapshot)
         }
         
         return width + Constants.Widget.margin.x
     }
     
-    private func drawRowItem(initWidth: CGFloat, symbol: String, iconColor: NSColor, value: Int64, valueColor: NSColor) -> CGFloat {
+    private func drawRowItem(initWidth: CGFloat, isInput: Bool, snapshot: RenderSnapshot) -> CGFloat {
+        let symbol = isInput ? self.symbols.input : self.symbols.output
+        let iconColor = isInput
+            ? self.inputColor(self.iconColorState, value: snapshot.inputValue)
+            : self.outputColor(self.iconColorState, value: snapshot.outputValue)
+        let text = isInput ? snapshot.inputText : snapshot.outputText
+        let valueColor = isInput
+            ? self.inputColor(self.valueColorState, value: snapshot.inputValue)
+            : self.outputColor(self.valueColorState, value: snapshot.outputValue)
         var width = initWidth
         
         if self.iconAlignmentState == "left" {
@@ -219,7 +239,7 @@ public class SpeedWidget: WidgetWrapper {
         }
         
         if self.valueState {
-            width += self.drawValue(value, offset: CGPoint(x: width, y: 0), color: valueColor)
+            width += self.drawValue(text, offset: CGPoint(x: width, y: 0), color: valueColor, snapshot: snapshot)
         }
         
         if self.iconAlignmentState == "right" {
@@ -240,8 +260,8 @@ public class SpeedWidget: WidgetWrapper {
         return width
     }
     
-    private func drawValue(_ value: Int64, offset: CGPoint, color: NSColor) -> CGFloat {
-        var rowWidth: CGFloat = self.unitsState ? 58 : 32
+    private func drawValue(_ text: String, offset: CGPoint, color: NSColor, snapshot: RenderSnapshot) -> CGFloat {
+        var rowWidth: CGFloat = snapshot.unitsState ? 58 : 32
         let height: CGFloat = self.frame.height
         let style = NSMutableParagraphStyle()
         style.alignment = self.valueAlignment
@@ -254,10 +274,10 @@ public class SpeedWidget: WidgetWrapper {
         ]
         
         let value = NSAttributedString.init(
-            string: Units(bytes: value).getReadableSpeed(base: self.base, unit: self.speedUnit, omitUnits: !self.unitsState),
+            string: text,
             attributes: inputStringAttributes
         )
-        if self.speedUnit != NetworkSpeedUnitAuto {
+        if snapshot.speedUnit != NetworkSpeedUnitAuto {
             rowWidth = max(rowWidth, value.size().width.rounded(.up) + (Constants.Widget.margin.x*2))
         }
         let rect = CGRect(x: offset.x, y: (height-size)/2 + offset.y + 1, width: rowWidth - (Constants.Widget.margin.x*2), height: size)
@@ -335,7 +355,7 @@ public class SpeedWidget: WidgetWrapper {
     
     // MARK: - two rows
     
-    private func drawTwoRows() -> CGFloat {
+    private func drawTwoRows(_ snapshot: RenderSnapshot) -> CGFloat {
         var width: CGFloat = 7
         var x: CGFloat = 7
         
@@ -348,19 +368,19 @@ public class SpeedWidget: WidgetWrapper {
         }
         
         if self.valueState {
-            var rowWidth: CGFloat = self.unitsState ? 48 : 30
+            var rowWidth: CGFloat = snapshot.unitsState ? 48 : 30
             let rowHeight: CGFloat = self.frame.height / 2
             let style = NSMutableParagraphStyle()
             style.alignment = self.valueAlignment
             
             let inputStringAttributes = [
                 NSAttributedString.Key.font: NSFont.systemFont(ofSize: 9, weight: .light),
-                NSAttributedString.Key.foregroundColor: self.inputColor(self.valueColorState),
+                NSAttributedString.Key.foregroundColor: self.inputColor(self.valueColorState, value: snapshot.inputValue),
                 NSAttributedString.Key.paragraphStyle: style
             ]
             let outputStringAttributes = [
                 NSAttributedString.Key.font: NSFont.systemFont(ofSize: 9, weight: .light),
-                NSAttributedString.Key.foregroundColor: self.outputColor(self.valueColorState),
+                NSAttributedString.Key.foregroundColor: self.outputColor(self.valueColorState, value: snapshot.outputValue),
                 NSAttributedString.Key.paragraphStyle: style
             ]
             
@@ -368,14 +388,14 @@ public class SpeedWidget: WidgetWrapper {
             let outputY: CGFloat = self.displayValueState == "io" ? 1 : rowHeight + 1
             
             let input = NSAttributedString.init(
-                string: Units(bytes: self.inputValue).getReadableSpeed(base: self.base, unit: self.speedUnit, omitUnits: !self.unitsState),
+                string: snapshot.inputText,
                 attributes: inputStringAttributes
             )
             let output = NSAttributedString.init(
-                string: Units(bytes: self.outputValue).getReadableSpeed(base: self.base, unit: self.speedUnit, omitUnits: !self.unitsState),
+                string: snapshot.outputText,
                 attributes: outputStringAttributes
             )
-            if self.speedUnit != NetworkSpeedUnitAuto {
+            if snapshot.speedUnit != NetworkSpeedUnitAuto {
                 rowWidth = max(rowWidth, max(input.size().width, output.size().width).rounded(.up) + (Constants.Widget.margin.x*2))
             }
             
@@ -390,18 +410,18 @@ public class SpeedWidget: WidgetWrapper {
         
         switch self.icon {
         case "dots":
-            self.drawDots(width)
+            self.drawDots(width, snapshot: snapshot)
         case "arrows":
-            self.drawArrows(width)
+            self.drawArrows(width, snapshot: snapshot)
         case "chars":
-            self.drawChars(width)
+            self.drawChars(width, snapshot: snapshot)
         default: break
         }
         
         return width
     }
     
-    private func drawDots(_ width: CGFloat) {
+    private func drawDots(_ width: CGFloat, snapshot: RenderSnapshot) {
         let rowHeight: CGFloat = self.frame.height / 2
         let size: CGFloat = 6
         let y: CGFloat = (rowHeight-size)/2
@@ -411,16 +431,16 @@ public class SpeedWidget: WidgetWrapper {
         
         var inputCircle = NSBezierPath()
         inputCircle = NSBezierPath(ovalIn: CGRect(x: x, y: inputY, width: size, height: size))
-        self.inputColor(self.iconColorState).set()
+        self.inputColor(self.iconColorState, value: snapshot.inputValue).set()
         inputCircle.fill()
         
         var outputCircle = NSBezierPath()
         outputCircle = NSBezierPath(ovalIn: CGRect(x: x, y: outputdY, width: size, height: size))
-        self.outputColor(self.iconColorState).set()
+        self.outputColor(self.iconColorState, value: snapshot.outputValue).set()
         outputCircle.fill()
     }
     
-    private func drawArrows(_ width: CGFloat) {
+    private func drawArrows(_ width: CGFloat, snapshot: RenderSnapshot) {
         let arrowAngle = CGFloat(Double.pi / 5)
         let half = self.frame.size.height / 2
         let scaleFactor = NSScreen.main?.backingScaleFactor ?? 1
@@ -445,7 +465,7 @@ public class SpeedWidget: WidgetWrapper {
             arrowAngle: arrowAngle
         )
         
-        self.inputColor(self.iconColorState).set()
+        self.inputColor(self.iconColorState, value: snapshot.inputValue).set()
         inputArrow.lineWidth = lineWidth
         inputArrow.stroke()
         inputArrow.close()
@@ -458,13 +478,13 @@ public class SpeedWidget: WidgetWrapper {
             arrowAngle: arrowAngle
         )
         
-        self.outputColor(self.iconColorState).set()
+        self.outputColor(self.iconColorState, value: snapshot.outputValue).set()
         outputArrow.lineWidth = lineWidth
         outputArrow.stroke()
         outputArrow.close()
     }
     
-    private func drawChars(_ width: CGFloat) {
+    private func drawChars(_ width: CGFloat, snapshot: RenderSnapshot) {
         let rowHeight: CGFloat = self.frame.height / 2
         let inputY: CGFloat = self.displayValueState == "io" ? rowHeight+1 : 1
         let outputY: CGFloat = self.displayValueState == "io" ? 1 : rowHeight+1
@@ -472,7 +492,7 @@ public class SpeedWidget: WidgetWrapper {
         
         let inputAttributes = [
             NSAttributedString.Key.font: NSFont.systemFont(ofSize: 9, weight: .regular),
-            NSAttributedString.Key.foregroundColor: self.inputColor(self.iconColorState),
+            NSAttributedString.Key.foregroundColor: self.inputColor(self.iconColorState, value: snapshot.inputValue),
             NSAttributedString.Key.paragraphStyle: NSMutableParagraphStyle()
         ]
         var rect = CGRect(x: x, y: inputY, width: 8, height: rowHeight)
@@ -481,7 +501,7 @@ public class SpeedWidget: WidgetWrapper {
         
         let outputAttributes = [
             NSAttributedString.Key.font: NSFont.systemFont(ofSize: 9, weight: .regular),
-            NSAttributedString.Key.foregroundColor: self.outputColor(self.iconColorState),
+            NSAttributedString.Key.foregroundColor: self.outputColor(self.iconColorState, value: snapshot.outputValue),
             NSAttributedString.Key.paragraphStyle: NSMutableParagraphStyle()
         ]
         rect = CGRect(x: x, y: outputY, width: 8, height: rowHeight)
@@ -626,8 +646,11 @@ public class SpeedWidget: WidgetWrapper {
     }
     
     @objc private func toggleUnits(_ sender: NSControl) {
-        self.unitsState = controlState(sender)
-        Store.shared.set(key: "\(self.title)_\(self.type.rawValue)_units", value: self.unitsState)
+        let state = controlState(sender)
+        self.queue.sync {
+            self.unitsState = state
+        }
+        Store.shared.set(key: "\(self.title)_\(self.type.rawValue)_units", value: state)
         self.display()
     }
     
@@ -671,17 +694,30 @@ public class SpeedWidget: WidgetWrapper {
     public func setValue(input: Int64, output: Int64) {
         let input = abs(input)
         let output = abs(output)
+        let base = self.base
+        let speedUnit = self.speedUnit
         let updated = self.queue.sync { () -> Bool in
-            var updated = false
-            if self._inputValue != input {
-                self._inputValue = input
-                updated = true
+            let unitsState = self.unitsState
+            let oldInput = self._inputValue
+            let oldOutput = self._outputValue
+            self._inputValue = input
+            self._outputValue = output
+            
+            let formatChanged = self.renderedBase != base || self.renderedSpeedUnit != speedUnit || self.renderedUnitsState != unitsState
+            let inputStr = Units(bytes: input).getReadableSpeed(base: base, unit: speedUnit, omitUnits: !unitsState)
+            let outputStr = Units(bytes: output).getReadableSpeed(base: base, unit: speedUnit, omitUnits: !unitsState)
+            let activeChanged = (oldInput < 1024) != (input < 1024) || (oldOutput < 1024) != (output < 1024)
+            let textChanged = inputStr != self.renderedInput || outputStr != self.renderedOutput
+            
+            if formatChanged || textChanged || activeChanged {
+                self.renderedBase = base
+                self.renderedSpeedUnit = speedUnit
+                self.renderedUnitsState = unitsState
+                self.renderedInput = inputStr
+                self.renderedOutput = outputStr
+                return true
             }
-            if self._outputValue != output {
-                self._outputValue = output
-                updated = true
-            }
-            return updated
+            return false
         }
         
         if updated {

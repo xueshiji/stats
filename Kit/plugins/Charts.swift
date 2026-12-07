@@ -698,9 +698,11 @@ public class LineChartView: ChartView {
         return super.hitTest(point) == nil ? nil : self
     }
     
-    public func addValue(_ value: DoubleValue) {
+    public func addValue(_ value: DoubleValue, notify: Bool = true) {
         self.history.append(value)
-        self.historyUpdated()
+        if notify {
+            self.historyUpdated()
+        }
     }
     
     private func slideTransition(_ dx: CGFloat, duration: CFTimeInterval) {
@@ -735,8 +737,8 @@ public class LineChartView: ChartView {
         }
     }
     
-    public func addValue(_ value: Double) {
-        self.addValue(DoubleValue(value))
+    public func addValue(_ value: Double, notify: Bool = true) {
+        self.addValue(DoubleValue(value), notify: notify)
     }
     
     public func reinit(_ num: Int = 60) {
