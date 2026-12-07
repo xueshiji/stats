@@ -26,7 +26,9 @@ internal class LoadReader: Reader<CPU_Load> {
     private var response: CPU_Load = CPU_Load()
     private var numCPUsU: natural_t = 0
     private var usagePerCore: [Double] = []
-    private var cores: [core_s]? = nil
+    private var eCoreIndices: [Int] = []
+    private var pCoreIndices: [Int] = []
+    private var sCoreIndices: [Int] = []
     
     public override func setup() {
         self.hasHyperthreadingCores = sysctlByName("hw.physicalcpu") != sysctlByName("hw.logicalcpu")
@@ -37,7 +39,11 @@ internal class LoadReader: Reader<CPU_Load> {
                 self.numCPUs = 1
             }
         }
-        self.cores = SystemKit.shared.device.info.cpu?.cores
+        if let cores = SystemKit.shared.device.info.cpu?.cores {
+            self.eCoreIndices = cores.filter { $0.type == .efficiency }.map { Int($0.id) }
+            self.pCoreIndices = cores.filter { $0.type == .performance }.map { Int($0.id) }
+            self.sCoreIndices = cores.filter { $0.type == .super }.map { Int($0.id) }
+        }
     }
     
     public override func read() {
@@ -45,7 +51,7 @@ internal class LoadReader: Reader<CPU_Load> {
         
         let result: kern_return_t = host_processor_info(machHostPort, PROCESSOR_CPU_LOAD_INFO, &self.numCPUsU, &self.cpuInfo, &self.numCpuInfo)
         if result == KERN_SUCCESS {
-            self.usagePerCore = []
+            self.usagePerCore.removeAll(keepingCapacity: true)
             
             if let prevCpuInfo = self.prevCpuInfo {
                 for i in 0 ..< Int32(self.numCPUs) {
@@ -125,35 +131,38 @@ internal class LoadReader: Reader<CPU_Load> {
         self.previousInfo = cpuInfo!
         self.response.totalUsage = self.response.systemLoad + self.response.userLoad
         
-        if let cores = self.cores {
-            let eCoresList: [Double] = cores.filter({ $0.type == .efficiency }).enumerated().compactMap { (i, c) -> Double? in
-                if self.response.usagePerCore.indices.contains(Int(c.id)) {
-                    return self.response.usagePerCore[Int(c.id)]
+        if !self.eCoreIndices.isEmpty {
+            var sum: Double = 0
+            for (i, id) in self.eCoreIndices.enumerated() {
+                if self.response.usagePerCore.indices.contains(id) {
+                    sum += self.response.usagePerCore[id]
+                } else if i < self.usagePerCore.count {
+                    sum += self.usagePerCore[i]
                 }
-                return i < self.usagePerCore.count ? self.usagePerCore[i] : 0
             }
-            let pCoresList: [Double] = cores.filter({ $0.type == .performance }).enumerated().compactMap { (i, c) -> Double? in
-                if self.response.usagePerCore.indices.contains(Int(c.id)) {
-                    return self.response.usagePerCore[Int(c.id)]
+            self.response.usageECores = sum / Double(self.eCoreIndices.count)
+        }
+        if !self.pCoreIndices.isEmpty {
+            var sum: Double = 0
+            for (i, id) in self.pCoreIndices.enumerated() {
+                if self.response.usagePerCore.indices.contains(id) {
+                    sum += self.response.usagePerCore[id]
+                } else if i < self.usagePerCore.count {
+                    sum += self.usagePerCore[i]
                 }
-                return i < self.usagePerCore.count ? self.usagePerCore[i] : 0
             }
-            let sCoresList: [Double] = cores.filter({ $0.type == .super }).enumerated().compactMap { (i, c) -> Double? in
-                if self.response.usagePerCore.indices.contains(Int(c.id)) {
-                    return self.response.usagePerCore[Int(c.id)]
+            self.response.usagePCores = sum / Double(self.pCoreIndices.count)
+        }
+        if !self.sCoreIndices.isEmpty {
+            var sum: Double = 0
+            for (i, id) in self.sCoreIndices.enumerated() {
+                if self.response.usagePerCore.indices.contains(id) {
+                    sum += self.response.usagePerCore[id]
+                } else if i < self.usagePerCore.count {
+                    sum += self.usagePerCore[i]
                 }
-                return i < self.usagePerCore.count ? self.usagePerCore[i] : 0
             }
-            
-            if !eCoresList.isEmpty {
-                self.response.usageECores = eCoresList.reduce(0, +)/Double(eCoresList.count)
-            }
-            if !pCoresList.isEmpty {
-                self.response.usagePCores = pCoresList.reduce(0, +)/Double(pCoresList.count)
-            }
-            if !sCoresList.isEmpty {
-                self.response.usageSCores = sCoresList.reduce(0, +)/Double(sCoresList.count)
-            }
+            self.response.usageSCores = sum / Double(self.sCoreIndices.count)
         }
         
         let response = self.response
@@ -194,7 +203,8 @@ public class ProcessReader: Reader<[TopProcess]> {
     }
     
     public override func read() {
-        if self.numberOfProcesses == 0 {
+        let limit = self.numberOfProcesses
+        if limit == 0 {
             return
         }
         
@@ -203,15 +213,11 @@ public class ProcessReader: Reader<[TopProcess]> {
         task.arguments = ["-Aceo pid,pcpu,comm", "-r"]
         
         let outputPipe = Pipe()
-        let errorPipe = Pipe()
-        
         defer {
             outputPipe.fileHandleForReading.closeFile()
-            errorPipe.fileHandleForReading.closeFile()
         }
-        
         task.standardOutput = outputPipe
-        task.standardError = errorPipe
+        task.standardError = FileHandle.nullDevice
         
         do {
             try task.run()
@@ -221,34 +227,35 @@ public class ProcessReader: Reader<[TopProcess]> {
         }
         
         let outputData = outputPipe.fileHandleForReading.readDataToEndOfFile()
-        let errorData = errorPipe.fileHandleForReading.readDataToEndOfFile()
-        let output = String(data: outputData, encoding: .utf8)
-        _ = String(data: errorData, encoding: .utf8)
-        guard let output, !output.isEmpty else { return }
+        task.waitUntilExit()
+        guard let output = String(data: outputData, encoding: .utf8), !output.isEmpty else { return }
         
         var index = 0
         var processes: [TopProcess] = []
+        processes.reserveCapacity(limit)
         output.enumerateLines { (line, stop) in
             if index != 0 {
-                let str = line.trimmingCharacters(in: .whitespaces)
-                let pidFind = str.findAndCrop(pattern: "^\\d+")
-                let usageFind = pidFind.remain.findAndCrop(pattern: "^[0-9,.]+ ")
-                let command = usageFind.remain.trimmingCharacters(in: .whitespaces)
-                let pid = Int(pidFind.cropped) ?? 0
-                let usage = Double(usageFind.cropped.replacingOccurrences(of: ",", with: ".")) ?? 0
-                
-                var name: String = command
-                if let app = NSRunningApplication(processIdentifier: pid_t(pid)), let n = app.localizedName {
-                    name = n
+                let trimmed = line.trimmingCharacters(in: .whitespaces)
+                let parts = trimmed.split(maxSplits: 2, omittingEmptySubsequences: true, whereSeparator: { $0 == " " || $0 == "\t" })
+                if parts.count >= 3 {
+                    let pid = Int(parts[0]) ?? 0
+                    let usageStr = parts[1].contains(",") ? parts[1].replacingOccurrences(of: ",", with: ".") : String(parts[1])
+                    let usage = Double(usageStr) ?? 0
+                    let command = parts[2].trimmingCharacters(in: .whitespaces)
+                    
+                    var name: String = command
+                    if let app = NSRunningApplication(processIdentifier: pid_t(pid)), let n = app.localizedName {
+                        name = n
+                    }
+                    if command.contains("com.apple.Virtua") && name.contains("Docker") {
+                        name = "Docker"
+                    }
+                    
+                    processes.append(TopProcess(pid: pid, name: name, usage: usage))
                 }
-                if command.contains("com.apple.Virtua") && name.contains("Docker") {
-                    name = "Docker"
-                }
-                
-                processes.append(TopProcess(pid: pid, name: name, usage: usage))
             }
             
-            if index == self.numberOfProcesses { stop = true }
+            if index == limit { stop = true }
             index += 1
         }
         
