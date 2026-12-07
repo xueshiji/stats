@@ -123,6 +123,8 @@ public class ProcessReader: Reader<[TopProcess]> {
     }
     
     private typealias dynGetResponsiblePidFuncType = @convention(c) (CInt) -> CInt
+    private static let processLineRegex = try? NSRegularExpression(pattern: "^\\d+\\** +.* +\\d+[A-Z]*\\+?\\-? *$")
+    private static let trailingSignRegex = try? NSRegularExpression(pattern: " (\\+|\\-)*$", options: .caseInsensitive)
     
     public override func setup() {
         self.popup = true
@@ -131,28 +133,26 @@ public class ProcessReader: Reader<[TopProcess]> {
     }
     
     public override func read() {
-        if self.numberOfProcesses == 0 {
+        let limit = self.numberOfProcesses
+        if limit == 0 {
             return
         }
+        let combined = self.combinedProcesses
         
         let task = Process()
         task.executableURL = URL(fileURLWithPath: "/usr/bin/top")
-        if self.combinedProcesses {
+        if combined {
             task.arguments = ["-l", "1", "-o", "mem", "-stats", "pid,command,mem"]
         } else {
-            task.arguments = ["-l", "1", "-o", "mem", "-n", "\(self.numberOfProcesses)", "-stats", "pid,command,mem"]
+            task.arguments = ["-l", "1", "-o", "mem", "-n", "\(limit)", "-stats", "pid,command,mem"]
         }
         
         let outputPipe = Pipe()
-        let errorPipe = Pipe()
-        
         defer {
             outputPipe.fileHandleForReading.closeFile()
-            errorPipe.fileHandleForReading.closeFile()
         }
-        
         task.standardOutput = outputPipe
-        task.standardError = errorPipe
+        task.standardError = FileHandle.nullDevice
         
         do {
             try task.run()
@@ -162,58 +162,56 @@ public class ProcessReader: Reader<[TopProcess]> {
         }
         
         let outputData = outputPipe.fileHandleForReading.readDataToEndOfFile()
-        let errorData = errorPipe.fileHandleForReading.readDataToEndOfFile()
+        task.waitUntilExit()
         // swiftlint:disable:next optional_data_string_conversion
         let output = String(decoding: outputData, as: UTF8.self)
-        _ = String(data: errorData, encoding: .utf8)
         guard !output.isEmpty else { return }
         
         var processes: [TopProcess] = []
+        if !combined {
+            processes.reserveCapacity(limit)
+        }
         output.enumerateLines { (line, _) in
-            if line.matches("^\\d+\\** +.* +\\d+[A-Z]*\\+?\\-? *$") {
-                processes.append(ProcessReader.parseProcess(line))
+            guard let first = line.first(where: { $0 != " " && $0 != "\t" }), first.isASCII && first.isNumber else { return }
+            if let regex = ProcessReader.processLineRegex,
+               regex.firstMatch(in: line, range: NSRange(location: 0, length: line.utf16.count)) != nil {
+                processes.append(ProcessReader.parseProcess(line, resolveAppName: !combined))
             }
         }
         
-        if !self.combinedProcesses {
+        if !combined {
             self.callback(processes)
             return
         }
         
-        var processGroups: [String: [TopProcess]] = [:]
+        var processGroups: [Int: (usage: Double, firstPid: Int, fallbackName: String)] = [:]
         for process in processes {
             let responsiblePid = ProcessReader.getResponsiblePid(process.pid)
-            let groupKey = "\(responsiblePid)"
-            
-            if processGroups[groupKey] != nil {
-                processGroups[groupKey]!.append(process)
+            if var existing = processGroups[responsiblePid] {
+                existing.usage += process.usage
+                processGroups[responsiblePid] = existing
             } else {
-                processGroups[groupKey] = [process]
+                processGroups[responsiblePid] = (process.usage, process.pid, process.name)
             }
         }
         
-        var result: [TopProcess] = []
-        for (_, processes) in processGroups {
-            let totalUsage = processes.reduce(0) { $0 + $1.usage }
-            let firstProcess = processes.first!
+        let topGroups = processGroups.sorted { $0.value.usage > $1.value.usage }.prefix(limit)
+        let result: [TopProcess] = topGroups.map { (responsiblePid, group) in
             let name: String
-            
-            if let app = NSRunningApplication(processIdentifier: pid_t(ProcessReader.getResponsiblePid(firstProcess.pid))),
+            if let app = NSRunningApplication(processIdentifier: pid_t(responsiblePid)),
                let appName = app.localizedName {
                 name = appName
+            } else if group.firstPid != responsiblePid,
+                      let app = NSRunningApplication(processIdentifier: pid_t(group.firstPid)),
+                      let appName = app.localizedName {
+                name = ProcessReader.normalizeName(command: group.fallbackName, name: appName)
             } else {
-                name = firstProcess.name
+                name = group.fallbackName
             }
-            
-            result.append(TopProcess(
-                pid: ProcessReader.getResponsiblePid(firstProcess.pid),
-                name: name,
-                usage: totalUsage
-            ))
+            return TopProcess(pid: responsiblePid, name: name, usage: group.usage)
         }
         
-        result.sort { $0.usage > $1.usage }
-        self.callback(Array(result.prefix(self.numberOfProcesses)))
+        self.callback(result)
     }
     
     private static let dynGetResponsiblePidFunc: UnsafeMutableRawPointer? = {
@@ -236,12 +234,14 @@ public class ProcessReader: Reader<[TopProcess]> {
     }
     
     static public func parseProcess(_ raw: String) -> TopProcess {
+        return self.parseProcess(raw, resolveAppName: true)
+    }
+    
+    static private func parseProcess(_ raw: String, resolveAppName: Bool) -> TopProcess {
         var str = raw.trimmingCharacters(in: .whitespaces)
-        let pidString = str.find(pattern: "^\\d+")
-        
-        if let range = str.range(of: pidString) {
-            str = str.replacingCharacters(in: range, with: "")
-        }
+        let pidEnd = str.firstIndex(where: { !$0.isASCII || !$0.isNumber }) ?? str.endIndex
+        let pidString = String(str[..<pidEnd])
+        str = String(str[pidEnd...])
         
         var arr = str.split(separator: " ")
         if arr.first == "*" {
@@ -258,11 +258,11 @@ public class ProcessReader: Reader<[TopProcess]> {
             .replacingOccurrences(of: pidString, with: "")
             .trimmingCharacters(in: .whitespaces)
             
-        if let regex = try? NSRegularExpression(pattern: " (\\+|\\-)*$", options: .caseInsensitive) {
-            command = regex.stringByReplacingMatches(in: command, options: [], range: NSRange(location: 0, length: command.count), withTemplate: "")
+        if let regex = ProcessReader.trailingSignRegex {
+            command = regex.stringByReplacingMatches(in: command, options: [], range: NSRange(location: 0, length: command.utf16.count), withTemplate: "")
         }
         
-        let pid = Int(pidString.filter("01234567890.".contains)) ?? 0
+        let pid = Int(pidString) ?? 0
         var usage = Double(usageString.filter("01234567890.".contains)) ?? 0
         if usageString.last == "G" {
             usage *= 1024 // apply gigabyte multiplier
@@ -274,14 +274,19 @@ public class ProcessReader: Reader<[TopProcess]> {
         }
         
         var name: String = command
-        if let app = NSRunningApplication(processIdentifier: pid_t(pid)), let n = app.localizedName {
+        if resolveAppName, let app = NSRunningApplication(processIdentifier: pid_t(pid)), let n = app.localizedName {
             name = n
         }
         
-        if command.contains("com.apple.Virtua") && name.contains("Docker") {
-            name = "Docker"
-        }
+        name = self.normalizeName(command: command, name: name)
         
         return TopProcess(pid: pid, name: name, usage: usage * Double(1000 * 1000))
+    }
+    
+    private static func normalizeName(command: String, name: String) -> String {
+        if command.contains("com.apple.Virtua") && name.contains("Docker") {
+            return "Docker"
+        }
+        return name
     }
 }
