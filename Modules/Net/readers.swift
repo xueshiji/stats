@@ -109,10 +109,22 @@ internal class UsageReader: Reader<Network_Usage>, CWEventDelegate, CLLocationMa
     }
     
     private let virtualInterfacePrefixes = ["utun", "ipsec", "ppp", "tun", "tap", "gif", "stf", "wg"]
+    private var dynamicStore: SCDynamicStore? = SCDynamicStoreCreate(nil, "Stats" as CFString, nil, nil)
+    private let dynamicStoreQueue = DispatchQueue(label: "eu.exelban.Stats.Net.dynamicStore")
+    private var iflistBuffer: [UInt8] = []
+    
+    private func copyDynamicStoreValue(_ key: String) -> CFPropertyList? {
+        return self.dynamicStoreQueue.sync {
+            if self.dynamicStore == nil {
+                self.dynamicStore = SCDynamicStoreCreate(nil, "Stats" as CFString, nil, nil)
+            }
+            return SCDynamicStoreCopyValue(self.dynamicStore, key as CFString)
+        }
+    }
     
     private var primaryInterface: String {
         get {
-            guard let global = SCDynamicStoreCopyValue(nil, "State:/Network/Global/IPv4" as CFString), let name = global["PrimaryInterface"] as? String else {
+            guard let global = self.copyDynamicStoreValue("State:/Network/Global/IPv4") as? [String: Any], let name = global["PrimaryInterface"] as? String else {
                 return ""
             }
             if self.isVirtualInterface(name), let physical = self.physicalInterface() {
@@ -136,9 +148,9 @@ internal class UsageReader: Reader<Network_Usage>, CWEventDelegate, CLLocationMa
     }
     
     private func physicalInterface() -> String? {
-        if let setup = SCDynamicStoreCopyValue(nil, "Setup:/Network/Global/IPv4" as CFString), let order = setup["ServiceOrder"] as? [String] {
+        if let setup = self.copyDynamicStoreValue("Setup:/Network/Global/IPv4") as? [String: Any], let order = setup["ServiceOrder"] as? [String] {
             for serviceID in order {
-                guard let service = SCDynamicStoreCopyValue(nil, "State:/Network/Service/\(serviceID)/IPv4" as CFString) as? [String: Any],
+                guard let service = self.copyDynamicStoreValue("State:/Network/Service/\(serviceID)/IPv4") as? [String: Any],
                       service["Router"] != nil, let name = service["InterfaceName"] as? String, !self.isVirtualInterface(name) else {
                     continue
                 }
@@ -306,20 +318,20 @@ internal class UsageReader: Reader<Network_Usage>, CWEventDelegate, CLLocationMa
             self.lastDetailsReadTS = .distantPast
         }
         
-        self.requestDetails()
+        self.requestDetails(interfaceID: interfaceID)
         
         let current: Bandwidth?
         if reader == "interface" {
-            current = self.readInterfaceBandwidth()
+            current = self.readInterfaceBandwidth(interfaceID: interfaceID)
         } else {
-            self.readInterfaceStatus()
+            self.readInterfaceStatus(interfaceID: interfaceID)
             current = self.readProcessBandwidth()
         }
         
         // drop one-shot counter jumps (e.g. on reconnect) without relying on the reported link rate
         let interval = self.interval ?? 1
         let maxDelta = Int64(12_500_000_000 * interval) // 100 Gbps
-        let adjustForVPN = self.vpnConnection && self.VPNMode
+        let adjustForVPN = self.VPNMode && self.vpnConnection
         let reachable = self.reachability.isReachable
         let usage = self.variablesQueue.sync {
             var delta = Bandwidth()
@@ -343,75 +355,79 @@ internal class UsageReader: Reader<Network_Usage>, CWEventDelegate, CLLocationMa
         self.callback(usage)
     }
     
-    private func readInterfaceBandwidth() -> Bandwidth? {
-        var interfaceAddresses: UnsafeMutablePointer<ifaddrs>? = nil
-        guard getifaddrs(&interfaceAddresses) == 0 else {
-            return nil
-        }
-        
-        var pointer = interfaceAddresses
-        while pointer != nil {
-            defer { pointer = pointer?.pointee.ifa_next }
-            guard let pointer = pointer else { break }
-            
-            if String(cString: pointer.pointee.ifa_name) != self.interfaceID {
-                continue
-            }
-            self.updateInterfaceInfo(pointer)
-        }
-        freeifaddrs(interfaceAddresses)
-        
-        return self.getBytesInfo()
+    private func readInterfaceBandwidth(interfaceID: String) -> Bandwidth? {
+        self.readInterfaceStatus(interfaceID: interfaceID)
+        return self.getBytesInfo(interfaceID: interfaceID)
     }
     
-    private func readInterfaceStatus() {
+    private func readInterfaceStatus(interfaceID: String) {
+        guard !interfaceID.isEmpty else { return }
         var interfaceAddresses: UnsafeMutablePointer<ifaddrs>? = nil
         guard getifaddrs(&interfaceAddresses) == 0 else { return }
+        defer { freeifaddrs(interfaceAddresses) }
         
-        var pointer = interfaceAddresses
-        while pointer != nil {
-            defer { pointer = pointer?.pointee.ifa_next }
-            guard let pointer = pointer else { break }
-            
-            if String(cString: pointer.pointee.ifa_name) != self.interfaceID {
-                continue
-            }
-            self.updateInterfaceInfo(pointer)
-        }
-        freeifaddrs(interfaceAddresses)
-    }
-    
-    private func updateInterfaceInfo(_ pointer: UnsafeMutablePointer<ifaddrs>) {
-        let interfaceID = String(cString: pointer.pointee.ifa_name)
-        let status = (pointer.pointee.ifa_flags & UInt32(IFF_UP)) != 0
+        var status: Bool? = nil
         var transmitRate: Double? = nil
+        var localV4: String? = nil
+        var localV6: String? = nil
+        var linkBaudRate: Double? = nil
         
-        if let wifiInterface = CWWiFiClient.shared().interface(withName: interfaceID) {
-            transmitRate = wifiInterface.transmitRate()
-        } else if let address = pointer.pointee.ifa_addr, address.pointee.sa_family == UInt8(AF_LINK) {
-            transmitRate = 0
-            if let raw = pointer.pointee.ifa_data {
-                let dataPtr = raw.assumingMemoryBound(to: if_data.self)
-                let ifData = dataPtr.pointee
-                let baud = UInt64(ifData.ifi_baudrate)
-                if baud > 0 && baud < UInt32.max {
-                    transmitRate = Double(baud) / 1_000_000.0
+        interfaceID.withCString { cInterfaceID in
+            var pointer = interfaceAddresses
+            while let current = pointer {
+                pointer = current.pointee.ifa_next
+                guard let namePtr = current.pointee.ifa_name, strcmp(namePtr, cInterfaceID) == 0 else {
+                    continue
+                }
+                
+                status = (current.pointee.ifa_flags & UInt32(IFF_UP)) != 0
+                if let address = current.pointee.ifa_addr {
+                    let family = address.pointee.sa_family
+                    if family == UInt8(AF_LINK) {
+                        var rate: Double = 0
+                        if let raw = current.pointee.ifa_data {
+                            let ifData = raw.assumingMemoryBound(to: if_data.self).pointee
+                            let baud = UInt64(ifData.ifi_baudrate)
+                            if baud > 0 && baud < UInt32.max {
+                                rate = Double(baud) / 1_000_000.0
+                            }
+                        }
+                        linkBaudRate = rate
+                    } else if family == UInt8(AF_INET) || family == UInt8(AF_INET6) {
+                        var ip = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+                        if getnameinfo(address, socklen_t(address.pointee.sa_len), &ip, socklen_t(ip.count), nil, socklen_t(0), NI_NUMERICHOST) == 0 {
+                            let ipStr = String(cString: ip)
+                            if !ipStr.isEmpty {
+                                if family == UInt8(AF_INET) {
+                                    localV4 = ipStr
+                                } else {
+                                    localV6 = ipStr
+                                }
+                            }
+                        }
+                    }
                 }
             }
-            if transmitRate == 0 {
-                transmitRate = self.readEthernetTransmitRate(interfaceID) ?? 0
-            }
+        }
+        
+        guard let status else { return }
+        
+        if let wifiInterface = self.wifiClient.interface(withName: interfaceID) {
+            transmitRate = wifiInterface.transmitRate()
+        } else if let baudRate = linkBaudRate {
+            transmitRate = baudRate == 0 ? (self.readEthernetTransmitRate(interfaceID) ?? 0) : baudRate
         }
         
         self.variablesQueue.sync {
-            guard self._usage.interface?.BSDName == interfaceID else { return }
-            self._usage.interface?.status = status
-            if let transmitRate {
-                self._usage.interface?.transmitRate = transmitRate
+            if self._usage.interface?.BSDName == interfaceID {
+                self._usage.interface?.status = status
+                if let transmitRate {
+                    self._usage.interface?.transmitRate = transmitRate
+                }
             }
+            self._usage.laddr.v4 = localV4
+            self._usage.laddr.v6 = localV6
         }
-        
-        self.getLocalIP(pointer)
     }
     
     private func readEthernetTransmitRate(_ interfaceID: String) -> Double? {
@@ -468,8 +484,8 @@ internal class UsageReader: Reader<Network_Usage>, CWEventDelegate, CLLocationMa
         return foundCounters ? Bandwidth(upload: totalUpload, download: totalDownload) : nil
     }
     
-    private func requestDetails() {
-        guard !self.interfaceID.isEmpty, !self.detailsInProgress else { return }
+    private func requestDetails(interfaceID: String) {
+        guard !interfaceID.isEmpty, !self.detailsInProgress else { return }
         if Date().timeIntervalSince(self.lastDetailsReadTS) < 15 { return }
         
         self.detailsInProgress = true
@@ -519,8 +535,8 @@ internal class UsageReader: Reader<Network_Usage>, CWEventDelegate, CLLocationMa
             for service in services {
                 if let interface = SCNetworkServiceGetInterface(service), let name = SCNetworkInterfaceGetBSDName(interface), name as String == interfaceID,
                    let serviceID = SCNetworkServiceGetServiceID(service) {
-                    let key = "State:/Network/Service/\(serviceID)/DNS" as CFString
-                    if let settings = SCDynamicStoreCopyValue(nil, key) as? [String: Any] {
+                    let key = "State:/Network/Service/\(serviceID)/DNS"
+                    if let settings = self.copyDynamicStoreValue(key) as? [String: Any] {
                         self.usage.dns = settings["ServerAddresses"] as? [String] ?? []
                     }
                 }
@@ -651,23 +667,6 @@ internal class UsageReader: Reader<Network_Usage>, CWEventDelegate, CLLocationMa
         }
     }
     
-    private func getLocalIP(_ pointer: UnsafeMutablePointer<ifaddrs>) {
-        guard let ifaAddr = pointer.pointee.ifa_addr else { return }
-        let family = ifaAddr.pointee.sa_family
-        guard family == UInt8(AF_INET) || family == UInt8(AF_INET6) else { return }
-        
-        var ip = [CChar](repeating: 0, count: Int(NI_MAXHOST))
-        guard getnameinfo(ifaAddr, socklen_t(ifaAddr.pointee.sa_len), &ip, socklen_t(ip.count), nil, socklen_t(0), NI_NUMERICHOST) == 0 else { return }
-        
-        let ipStr = String(cString: ip)
-        guard !ipStr.isEmpty else { return }
-        if family == UInt8(AF_INET) {
-            self.usage.laddr.v4 = ipStr
-        } else {
-            self.usage.laddr.v6 = ipStr
-        }
-    }
-    
     private func getPublicIP() {
         guard self.publicIPState else { return }
         
@@ -703,27 +702,30 @@ internal class UsageReader: Reader<Network_Usage>, CWEventDelegate, CLLocationMa
         }
     }
     
-    private func getBytesInfo() -> Bandwidth? {
-        let index = if_nametoindex(self.interfaceID)
+    private func getBytesInfo(interfaceID: String) -> Bandwidth? {
+        let index = if_nametoindex(interfaceID)
         guard index != 0 else { return nil }
         
         var mib: [Int32] = [CTL_NET, PF_ROUTE, 0, 0, NET_RT_IFLIST2, Int32(index)]
         var size: size_t = 0
         guard sysctl(&mib, u_int(mib.count), nil, &size, nil, 0) == 0, size > 0 else { return nil }
-        var buffer = [UInt8](repeating: 0, count: size)
-        guard sysctl(&mib, u_int(mib.count), &buffer, &size, nil, 0) == 0 else { return nil }
+        if self.iflistBuffer.count < size {
+            self.iflistBuffer = [UInt8](repeating: 0, count: size)
+        }
+        size = self.iflistBuffer.count
+        guard sysctl(&mib, u_int(mib.count), &self.iflistBuffer, &size, nil, 0) == 0 else { return nil }
         
         var offset = 0
         while offset + MemoryLayout<if_msghdr>.size <= size {
             var header = if_msghdr()
-            buffer.withUnsafeBytes { src in
+            self.iflistBuffer.withUnsafeBytes { src in
                 _ = memcpy(&header, src.baseAddress?.advanced(by: offset), MemoryLayout<if_msghdr>.size)
             }
             guard header.ifm_msglen > 0 else { return nil }
             
             if Int32(header.ifm_type) == RTM_IFINFO2, offset + MemoryLayout<if_msghdr2>.size <= size {
                 var header2 = if_msghdr2()
-                buffer.withUnsafeBytes { src in
+                self.iflistBuffer.withUnsafeBytes { src in
                     _ = memcpy(&header2, src.baseAddress?.advanced(by: offset), MemoryLayout<if_msghdr2>.size)
                 }
                 if UInt32(header2.ifm_index) == index {
