@@ -651,9 +651,11 @@ private func driveDetails(_ disk: DADisk, removableState: Bool) -> drive? {
 struct io {
     var read: Int
     var write: Int
+    var startTime: UInt64
 }
 
 public class ProcessReader: Reader<[Disk_process]> {
+    private let readLock = NSLock()
     private let queue = DispatchQueue(label: "eu.exelban.Disk.processReader")
     
     private var _list: [Int32: io] = [:]
@@ -672,16 +674,52 @@ public class ProcessReader: Reader<[Disk_process]> {
         self.setInterval(1)
     }
     
+    public override func pause() {
+        super.pause()
+        self.reset()
+    }
+    
+    public override func stop() {
+        super.stop()
+        self.reset()
+    }
+    
+    private func reset() {
+        self.readLock.lock()
+        defer { self.readLock.unlock() }
+        self.list = [:]
+    }
+    
     public override func read() {
-        guard self.numberOfProcesses != 0, let output = runProcess(path: "/bin/ps", args: ["-Aceo pid,comm", "-r"]) else { return }
+        self.readLock.lock()
+        defer { self.readLock.unlock() }
         
-        var snapshot = self.list
-        var processes: [Disk_process] = []
-        output.enumerateLines { (line, _) in
-            let str = line.trimmingCharacters(in: .whitespaces)
-            let pidFind = str.findAndCrop(pattern: "^\\d+")
-            guard let pid = Int32(pidFind.cropped) else { return }
-            let name = pidFind.remain
+        let limit = self.numberOfProcesses
+        guard limit > 0 else {
+            self.list = [:]
+            return
+        }
+        
+        let estimatedCount = proc_listallpids(nil, 0)
+        guard estimatedCount > 0 else { return }
+        var pids = [pid_t](repeating: 0, count: Int(estimatedCount) + 64)
+        var pidsReturned = proc_listallpids(&pids, Int32(pids.count * MemoryLayout<pid_t>.stride))
+        if pidsReturned >= pids.count {
+            let refreshed = max(Int(proc_listallpids(nil, 0)), pids.count)
+            pids = [pid_t](repeating: 0, count: refreshed + 128)
+            pidsReturned = proc_listallpids(&pids, Int32(pids.count * MemoryLayout<pid_t>.stride))
+        }
+        guard pidsReturned > 0 else { return }
+        let pidCount = min(Int(pidsReturned), pids.count)
+        
+        let previousSnapshot = self.list
+        var nextSnapshot: [Int32: io] = [:]
+        nextSnapshot.reserveCapacity(pidCount)
+        var deltas: [(pid: Int32, read: Int, write: Int)] = []
+        
+        for i in 0..<pidCount {
+            let pid = pids[i]
+            guard pid > 0 else { continue }
             
             var usage = rusage_info_current()
             let result = withUnsafeMutablePointer(to: &usage) {
@@ -689,29 +727,27 @@ public class ProcessReader: Reader<[Disk_process]> {
                     proc_pid_rusage(pid, RUSAGE_INFO_CURRENT, $0)
                 }
             }
-            guard result != -1 else { return }
+            guard result != -1 else { continue }
             
             let bytesRead = Int(clamping: usage.ri_diskio_bytesread)
             let bytesWritten = Int(clamping: usage.ri_diskio_byteswritten)
             
-            if snapshot[pid] == nil {
-                snapshot[pid] = io(read: bytesRead, write: bytesWritten)
-            }
-            
-            if let v = snapshot[pid] {
+            if let v = previousSnapshot[pid],
+               v.startTime == usage.ri_proc_start_abstime,
+               bytesRead >= v.read,
+               bytesWritten >= v.write {
                 let read = bytesRead - v.read
                 let write = bytesWritten - v.write
-                if read != 0 || write != 0 {
-                    processes.append(Disk_process(pid: Int(pid), name: name, read: read, write: write))
+                if read > 0 || write > 0 {
+                    deltas.append((pid: pid, read: read, write: write))
                 }
             }
             
-            snapshot[pid]?.read = bytesRead
-            snapshot[pid]?.write = bytesWritten
+            nextSnapshot[pid] = io(read: bytesRead, write: bytesWritten, startTime: usage.ri_proc_start_abstime)
         }
-        self.list = snapshot
+        self.list = nextSnapshot
         
-        processes.sort {
+        deltas.sort {
             let firstMax = max($0.read, $0.write)
             let secondMax = max($1.read, $1.write)
             let firstMin = min($0.read, $0.write)
@@ -723,29 +759,23 @@ public class ProcessReader: Reader<[Disk_process]> {
             return firstMax < secondMax // max values are not the same, sort by max value
         }
         
-        self.callback(processes.suffix(self.numberOfProcesses).reversed())
+        var pathBuf = [CChar](repeating: 0, count: Int(MAXPATHLEN) * 4)
+        var nameBuf = [CChar](repeating: 0, count: Int(MAXPATHLEN))
+        let top: [Disk_process] = deltas.suffix(limit).reversed().map { entry in
+            let name: String
+            if proc_pidpath(entry.pid, &pathBuf, UInt32(pathBuf.count)) > 0 {
+                let last = (String(cString: pathBuf) as NSString).lastPathComponent
+                name = last.isEmpty ? "\(entry.pid)" : last
+            } else if proc_name(entry.pid, &nameBuf, UInt32(nameBuf.count)) > 0 {
+                name = String(cString: nameBuf)
+            } else {
+                name = "\(entry.pid)"
+            }
+            return Disk_process(pid: Int(entry.pid), name: name, read: entry.read, write: entry.write)
+        }
+        
+        self.callback(top)
     }
-}
-
-private func runProcess(path: String, args: [String] = []) -> String? {
-    let task = Process()
-    task.executableURL = URL(fileURLWithPath: path)
-    task.arguments = args
-    
-    let outputPipe = Pipe()
-    defer {
-        outputPipe.fileHandleForReading.closeFile()
-    }
-    task.standardOutput = outputPipe
-    
-    do {
-        try task.run()
-    } catch {
-        return nil
-    }
-    
-    let outputData = outputPipe.fileHandleForReading.readDataToEndOfFile()
-    return String(data: outputData, encoding: .utf8)
 }
 
 internal class SMARTReader: Reader<Disks> {
