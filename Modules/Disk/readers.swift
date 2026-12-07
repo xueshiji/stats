@@ -49,62 +49,120 @@ internal class CapacityReader: Reader<Disks> {
     private let readLock = NSLock()
     private let list = Disks()
     
-    private var purgableSpace: [URL: (Date, Int64)] = [:]
+    private var purgableSpace: [URL: (TimeInterval, Int64)] = [:]
+    private var daSession: DASession? = DASessionCreate(kCFAllocatorDefault)
+    private let dirtyLock = NSLock()
+    private var volumesDirty: Bool = true
+    private var lastRemovableState: Bool? = nil
+    private var lastVolumeScan: TimeInterval = -.infinity
+    
+    public override func setup() {
+        let nc = NSWorkspace.shared.notificationCenter
+        nc.addObserver(self, selector: #selector(self.invalidateVolumes), name: NSWorkspace.didMountNotification, object: nil)
+        nc.addObserver(self, selector: #selector(self.invalidateVolumes), name: NSWorkspace.didUnmountNotification, object: nil)
+        nc.addObserver(self, selector: #selector(self.invalidateVolumes), name: NSWorkspace.didRenameVolumeNotification, object: nil)
+    }
+    
+    deinit {
+        NSWorkspace.shared.notificationCenter.removeObserver(self)
+    }
+    
+    private func markVolumesDirty() {
+        self.dirtyLock.lock()
+        self.volumesDirty = true
+        self.dirtyLock.unlock()
+    }
+    
+    private func consumeVolumesDirty() -> Bool {
+        self.dirtyLock.lock()
+        let dirty = self.volumesDirty
+        self.volumesDirty = false
+        self.dirtyLock.unlock()
+        return dirty
+    }
+    
+    @objc private func invalidateVolumes() {
+        self.markVolumesDirty()
+    }
     
     public override func read() {
         self.readLock.lock()
         defer { self.readLock.unlock() }
         
-        let keys: [URLResourceKey] = [.volumeNameKey]
         let removableState = Store.shared.bool(key: "Disk_removable", defaultValue: false)
+        let now = ProcessInfo.processInfo.systemUptime
+        let dirty = self.consumeVolumesDirty()
+        let needsFullScan = dirty || self.lastRemovableState != removableState || self.list.array.isEmpty || now - self.lastVolumeScan >= 30
+        
+        if !needsFullScan {
+            var statFailed = false
+            let current = self.list.array
+            for (idx, d) in current.enumerated() {
+                guard let path = d.path else { continue }
+                if let free = self.fastFreeSpaceInBytes(path, fileSystem: d.fileSystem) {
+                    self.list.updateFreeSize(idx, newValue: free)
+                } else {
+                    statFailed = true
+                    break
+                }
+            }
+            if !statFailed {
+                self.callback(Disks(self.list.array))
+                return
+            }
+        }
+        
+        let keys: [URLResourceKey] = [.volumeNameKey]
         guard let paths = FileManager.default.mountedVolumeURLs(includingResourceValuesForKeys: keys, options: [.skipHiddenVolumes]) else {
+            self.markVolumesDirty()
             return
         }
         
-        guard let session = DASessionCreate(kCFAllocatorDefault) else {
+        guard let resolved = resolveDisks(for: paths, session: &self.daSession) else {
+            self.markVolumesDirty()
             error("cannot create main DASessionCreate()", log: self.log)
             return
         }
+        if !resolved.isEmpty && resolved.allSatisfy({ $0.disk == nil }) {
+            self.markVolumesDirty()
+        }
         
         var active: [String] = []
-        for url in paths {
-            if url.pathComponents.count == 1 || (url.pathComponents.count > 1 && url.pathComponents[1] == "Volumes") {
-                if let disk = DADiskCreateFromVolumePath(kCFAllocatorDefault, session, url as CFURL) {
-                    if let diskName = DADiskGetBSDName(disk) {
-                        let BSDName: String = String(cString: diskName)
-                        active.append(BSDName)
-                        
-                        if let d = self.list.first(where: { $0.BSDName == BSDName}), let idx = self.list.index(where: { $0.BSDName == BSDName}) {
-                            if d.removable && !removableState {
-                                if let path = d.path { self.purgableSpace.removeValue(forKey: path) }
-                                self.list.remove(at: idx)
-                                continue
-                            }
-                            
-                            if driveIdentityChanged(d, url, disk) {
-                                if let path = d.path { self.purgableSpace.removeValue(forKey: path) }
-                                self.list.remove(at: idx)
-                            } else {
-                                if let path = d.path {
-                                    self.list.updateFreeSize(idx, newValue: self.diskSpaceInBytes(path, fileSystem: d.fileSystem).free)
-                                }
-                                continue
-                            }
-                        }
-                        
-                        if var d = driveDetails(disk, removableState: removableState) {
-                            if let path = d.path {
-                                let space = self.diskSpaceInBytes(path, fileSystem: d.fileSystem)
-                                d.free = space.free
-                                d.size = space.total
-                            }
-                            guard d.size != 0 else {
-                                continue
-                            }
-                            self.list.append(d)
-                            self.list.sort()
-                        }
+        for (url, disk) in resolved {
+            guard let disk else { continue }
+            if let diskName = DADiskGetBSDName(disk) {
+                let BSDName: String = String(cString: diskName)
+                active.append(BSDName)
+                
+                if let d = self.list.first(where: { $0.BSDName == BSDName}), let idx = self.list.index(where: { $0.BSDName == BSDName}) {
+                    if d.removable && !removableState {
+                        if let path = d.path { self.purgableSpace.removeValue(forKey: path) }
+                        self.list.remove(at: idx)
+                        continue
                     }
+                    
+                    if driveIdentityChanged(d, url, disk) {
+                        if let path = d.path { self.purgableSpace.removeValue(forKey: path) }
+                        self.list.remove(at: idx)
+                    } else {
+                        if let path = d.path {
+                            self.list.updateFreeSize(idx, newValue: self.diskSpaceInBytes(path, fileSystem: d.fileSystem).free)
+                        }
+                        continue
+                    }
+                }
+                
+                if var d = driveDetails(disk, removableState: removableState) {
+                    if let path = d.path {
+                        let space = self.diskSpaceInBytes(path, fileSystem: d.fileSystem)
+                        d.free = space.free
+                        d.size = space.total
+                    }
+                    guard d.size != 0 else {
+                        continue
+                    }
+                    self.list.append(d)
+                    self.list.sort()
                 }
             }
         }
@@ -117,33 +175,73 @@ internal class CapacityReader: Reader<Disks> {
             }
         }
         
+        self.lastRemovableState = removableState
+        self.lastVolumeScan = now
         self.callback(Disks(self.list.array))
         
+    }
+    
+    private func statfsSpace(_ stat: inout statfs) -> (total: Int64, available: Int64)? {
+        let blockSize = Int64(stat.f_bsize)
+        guard let blocks = Int64(exactly: stat.f_blocks),
+              let bavail = Int64(exactly: stat.f_bavail) else { return nil }
+        let (total, totalOverflow) = blocks.multipliedReportingOverflow(by: blockSize)
+        let (available, availOverflow) = bavail.multipliedReportingOverflow(by: blockSize)
+        guard !totalOverflow, !availOverflow else { return nil }
+        return (total, available)
+    }
+    
+    private func fastFreeSpaceInBytes(_ path: URL, fileSystem: String) -> Int64? {
+        var stat = statfs()
+        guard statfs(path.path, &stat) == 0 else { return nil }
+        let mntonnameCapacity = MemoryLayout.size(ofValue: stat.f_mntonname)
+        let mountPoint = withUnsafePointer(to: &stat.f_mntonname) {
+            $0.withMemoryRebound(to: CChar.self, capacity: mntonnameCapacity) {
+                String(cString: $0)
+            }
+        }
+        guard mountPoint == path.path, let space = self.statfsSpace(&stat) else { return nil }
+        let used = space.total - space.available
+        
+        var purgeable: Int64 = 0
+        if fileSystem == "apfs" {
+            let now = ProcessInfo.processInfo.systemUptime
+            if let pair = self.purgableSpace[path], now - pair.0 <= 60 {
+                purgeable = pair.1
+            } else {
+                let value = CSDiskSpaceGetRecoveryEstimate(path as NSURL)
+                if used > 0 && value <= UInt64(used) {
+                    purgeable = Int64(value)
+                }
+                self.purgableSpace[path] = (now, purgeable)
+            }
+        }
+        
+        return space.available + purgeable
     }
     private func diskSpaceInBytes(_ path: URL, fileSystem: String) -> (total: Int64, free: Int64) {
         var path = path
         path.removeAllCachedResourceValues()
         
         var stat = statfs()
-        if statfs(path.path, &stat) == 0 {
-            let total = Int64(stat.f_blocks) * Int64(stat.f_bsize)
-            let available = Int64(stat.f_bavail) * Int64(stat.f_bsize)
-            let used = total - available
+        if statfs(path.path, &stat) == 0, let space = self.statfsSpace(&stat) {
+            let used = space.total - space.available
             
             var purgeable: Int64 = 0
             if fileSystem == "apfs" {
-                if let pair = self.purgableSpace[path], Date().timeIntervalSince(pair.0) <= 60 {
+                let now = ProcessInfo.processInfo.systemUptime
+                if let pair = self.purgableSpace[path], now - pair.0 <= 60 {
                     purgeable = pair.1
                 } else {
                     let value = CSDiskSpaceGetRecoveryEstimate(path as NSURL)
                     if used > 0 && value <= UInt64(used) {
                         purgeable = Int64(value)
                     }
-                    self.purgableSpace[path] = (Date(), purgeable)
+                    self.purgableSpace[path] = (now, purgeable)
                 }
             }
             
-            return (total, available + purgeable)
+            return (space.total, space.available + purgeable)
         }
         
         var total: Int64 = 0
@@ -171,17 +269,35 @@ internal class CapacityReader: Reader<Disks> {
 }
 
 internal class ActivityReader: Reader<Disks> {
+    private struct CachedVolume {
+        var drive: drive
+        let driverID: UInt64?
+        let driver: io_registry_entry_t
+        var hasStatistics: Bool = false
+    }
+    
     private var list: Disks = Disks()
     private let readLock = NSLock()
+    private let dirtyLock = NSLock()
     private var samples: [UInt64: (read: UInt64?, write: UInt64?, time: UInt64)] = [:]
+    private var daSession: DASession? = DASessionCreate(kCFAllocatorDefault)
+    private var cachedVolumes: [CachedVolume] = []
+    private var volumesDirty: Bool = true
+    private var lastRemovableState: Bool? = nil
+    private var lastVolumeScan: TimeInterval = -.infinity
     
     override func setup() {
         self.setInterval(1)
-        NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(self.reset), name: NSWorkspace.didWakeNotification, object: nil)
+        let nc = NSWorkspace.shared.notificationCenter
+        nc.addObserver(self, selector: #selector(self.reset), name: NSWorkspace.didWakeNotification, object: nil)
+        nc.addObserver(self, selector: #selector(self.invalidateVolumes), name: NSWorkspace.didMountNotification, object: nil)
+        nc.addObserver(self, selector: #selector(self.invalidateVolumes), name: NSWorkspace.didUnmountNotification, object: nil)
+        nc.addObserver(self, selector: #selector(self.invalidateVolumes), name: NSWorkspace.didRenameVolumeNotification, object: nil)
     }
     
     deinit {
         NSWorkspace.shared.notificationCenter.removeObserver(self)
+        self.releaseCachedVolumes()
     }
     
     public override func pause() {
@@ -194,75 +310,162 @@ internal class ActivityReader: Reader<Disks> {
         self.reset()
     }
     
+    private func markVolumesDirty() {
+        self.dirtyLock.lock()
+        self.volumesDirty = true
+        self.dirtyLock.unlock()
+    }
+    
+    private func consumeVolumesDirty() -> Bool {
+        self.dirtyLock.lock()
+        let dirty = self.volumesDirty
+        self.volumesDirty = false
+        self.dirtyLock.unlock()
+        return dirty
+    }
+    
+    @objc private func invalidateVolumes() {
+        self.markVolumesDirty()
+    }
+    
     @objc private func reset() {
         self.readLock.lock()
         defer { self.readLock.unlock() }
         self.samples.removeAll()
+        self.releaseCachedVolumes()
+        self.daSession = nil
+        self.lastVolumeScan = -.infinity
+        self.markVolumesDirty()
+    }
+    
+    private func releaseCachedVolumes() {
+        for item in self.cachedVolumes where item.driver != 0 {
+            IOObjectRelease(item.driver)
+        }
+        self.cachedVolumes.removeAll()
+    }
+    
+    private func refreshVolumes(removableState: Bool) -> Bool {
+        let keys: [URLResourceKey] = [.volumeNameKey]
+        guard let paths = FileManager.default.mountedVolumeURLs(includingResourceValuesForKeys: keys),
+              let resolved = resolveDisks(for: paths, session: &self.daSession) else {
+            return false
+        }
+        if !resolved.isEmpty && resolved.allSatisfy({ $0.disk == nil }) {
+            return false
+        }
+        
+        var next: [CachedVolume] = []
+        for (url, disk) in resolved {
+            guard let disk else {
+                if var d = self.list.first(where: { $0.path == url }), !d.removable || removableState {
+                    d.activity = stats()
+                    next.append(CachedVolume(drive: d, driverID: nil, driver: 0))
+                }
+                continue
+            }
+            guard let d = driveDetails(disk, removableState: removableState) else { continue }
+            
+            let media = DADiskCopyIOMedia(disk)
+            guard media != 0 else {
+                next.append(CachedVolume(drive: d, driverID: nil, driver: 0))
+                continue
+            }
+            defer { IOObjectRelease(media) }
+            guard let driver = getDeviceIOParent(media) else {
+                next.append(CachedVolume(drive: d, driverID: nil, driver: 0))
+                continue
+            }
+            var id: UInt64 = 0
+            guard IORegistryEntryGetRegistryEntryID(driver, &id) == KERN_SUCCESS else {
+                IOObjectRelease(driver)
+                next.append(CachedVolume(drive: d, driverID: nil, driver: 0))
+                continue
+            }
+            next.append(CachedVolume(drive: d, driverID: id, driver: driver))
+        }
+        
+        self.releaseCachedVolumes()
+        self.cachedVolumes = next
+        self.lastRemovableState = removableState
+        self.lastVolumeScan = ProcessInfo.processInfo.systemUptime
+        return true
     }
     
     public override func read() {
         self.readLock.lock()
         defer { self.readLock.unlock() }
         
-        let keys: [URLResourceKey] = [.volumeNameKey]
         let removableState = Store.shared.bool(key: "Disk_removable", defaultValue: false)
-        guard let paths = FileManager.default.mountedVolumeURLs(includingResourceValuesForKeys: keys),
-              let session = DASessionCreate(kCFAllocatorDefault) else {
-            self.samples.removeAll()
-            
-            let list = Disks()
-            
-            for var d in self.list.array {
-                d.activity = stats()
-                list.append(d)
+        let now = ProcessInfo.processInfo.systemUptime
+        let dirty = self.consumeVolumesDirty()
+        if dirty || self.lastRemovableState != removableState || now - self.lastVolumeScan >= 30 {
+            if !self.refreshVolumes(removableState: removableState) {
+                self.markVolumesDirty()
+                self.samples.removeAll()
+                self.releaseCachedVolumes()
+                
+                let list = Disks()
+                for var d in self.list.array {
+                    d.activity = stats()
+                    list.append(d)
+                }
+                self.list = list
+                self.callback(list)
+                return
             }
-            
-            self.list = list
-            self.callback(list)
-            return
         }
         
         let list = Disks()
         var values: [UInt64: stats] = [:]
-        for url in paths {
-            if url.pathComponents.count == 1 || (url.pathComponents.count > 1 && url.pathComponents[1] == "Volumes") {
-                guard let disk = DADiskCreateFromVolumePath(kCFAllocatorDefault, session, url as CFURL) else {
-                    if var d = self.list.first(where: { $0.path == url }), !d.removable || removableState {
-                        d.activity = stats()
-                        list.append(d)
-                    }
-                    continue
-                }
-                guard var d = driveDetails(disk, removableState: removableState) else { continue }
-                defer { list.append(d) }
-                
-                let media = DADiskCopyIOMedia(disk)
-                guard media != 0 else { continue }
-                defer { IOObjectRelease(media) }
-                guard let driver = getDeviceIOParent(media) else { continue }
-                defer { IOObjectRelease(driver) }
-                var id: UInt64 = 0
-                guard IORegistryEntryGetRegistryEntryID(driver, &id) == KERN_SUCCESS else { continue }
-                
-                if let value = values[id] {
-                    d.activity = value
-                    continue
-                }
-                
-                let property = IORegistryEntryCreateCFProperty(driver, kIOBlockStorageDriverStatisticsKey as CFString, kCFAllocatorDefault, 0)
-                let counters = property?.takeRetainedValue() as? NSDictionary
-                let time = DispatchTime.now().uptimeNanoseconds
-                let previous = self.samples[id]
-                let elapsed = previous.map { time > $0.time ? Double(time - $0.time) / 1_000_000_000 : 0 } ?? 0
-                
-                let read = ActivityReader.activity(counters?.object(forKey: kIOBlockStorageDriverStatisticsBytesReadKey), previous: previous?.read, elapsed: elapsed)
-                let write = ActivityReader.activity(counters?.object(forKey: kIOBlockStorageDriverStatisticsBytesWrittenKey), previous: previous?.write, elapsed: elapsed)
-                d.activity = stats(read: read.rate, write: write.rate, readBytes: Int64(clamping: read.bytes ?? 0), writeBytes: Int64(clamping: write.bytes ?? 0))
-                self.samples[id] = (read.bytes, write.bytes, time)
-                values[id] = d.activity
+        var missingDriver = false
+        for idx in self.cachedVolumes.indices {
+            let item = self.cachedVolumes[idx]
+            var d = item.drive
+            guard let id = item.driverID, item.driver != 0 else {
+                d.activity = stats()
+                list.append(d)
+                continue
             }
+            
+            if let value = values[id] {
+                d.activity = value
+                list.append(d)
+                continue
+            }
+            
+            guard IORegistryEntryInPlane(item.driver, kIOServicePlane) != 0 else {
+                missingDriver = true
+                d.activity = stats()
+                list.append(d)
+                continue
+            }
+            
+            let property = IORegistryEntryCreateCFProperty(item.driver, kIOBlockStorageDriverStatisticsKey as CFString, kCFAllocatorDefault, 0)
+            if property != nil {
+                self.cachedVolumes[idx].hasStatistics = true
+            } else {
+                var checkID: UInt64 = 0
+                if item.hasStatistics || IORegistryEntryGetRegistryEntryID(item.driver, &checkID) != KERN_SUCCESS {
+                    missingDriver = true
+                }
+            }
+            let counters = property?.takeRetainedValue() as? NSDictionary
+            let time = DispatchTime.now().uptimeNanoseconds
+            let previous = self.samples[id]
+            let elapsed = previous.map { time > $0.time ? Double(time - $0.time) / 1_000_000_000 : 0 } ?? 0
+            
+            let read = ActivityReader.activity(counters?.object(forKey: kIOBlockStorageDriverStatisticsBytesReadKey), previous: previous?.read, elapsed: elapsed)
+            let write = ActivityReader.activity(counters?.object(forKey: kIOBlockStorageDriverStatisticsBytesWrittenKey), previous: previous?.write, elapsed: elapsed)
+            d.activity = stats(read: read.rate, write: write.rate, readBytes: Int64(clamping: read.bytes ?? 0), writeBytes: Int64(clamping: write.bytes ?? 0))
+            self.samples[id] = (read.bytes, write.bytes, time)
+            values[id] = d.activity
+            list.append(d)
         }
         
+        if missingDriver {
+            self.markVolumesDirty()
+        }
         list.sort()
         self.samples = self.samples.filter { values[$0.key] != nil }
         self.list = list
@@ -322,6 +525,37 @@ internal func getDeviceIOParent(_ media: io_registry_entry_t) -> io_registry_ent
     guard let driver else { return nil }
     IOObjectRetain(driver)
     return driver
+}
+
+private func resolveDisks(for paths: [URL], session: inout DASession?) -> [(url: URL, disk: DADisk?)]? {
+    if session == nil {
+        session = DASessionCreate(kCFAllocatorDefault)
+    }
+    guard let current = session else { return nil }
+    
+    let candidates = paths.filter { $0.pathComponents.count == 1 || ($0.pathComponents.count > 1 && $0.pathComponents[1] == "Volumes") }
+    var resolved: [(url: URL, disk: DADisk?)] = []
+    resolved.reserveCapacity(candidates.count)
+    var matchedAny = false
+    for url in candidates {
+        let disk = DADiskCreateFromVolumePath(kCFAllocatorDefault, current, url as CFURL)
+        if disk != nil { matchedAny = true }
+        resolved.append((url, disk))
+    }
+    if !candidates.isEmpty && !matchedAny {
+        session = DASessionCreate(kCFAllocatorDefault)
+        guard let refreshed = session else { return nil }
+        resolved.removeAll(keepingCapacity: true)
+        for url in candidates {
+            let disk = DADiskCreateFromVolumePath(kCFAllocatorDefault, refreshed, url as CFURL)
+            if disk != nil { matchedAny = true }
+            resolved.append((url, disk))
+        }
+        if !matchedAny {
+            session = nil
+        }
+    }
+    return resolved
 }
 
 private func driveIdentityChanged(_ d: drive, _ url: URL, _ disk: DADisk) -> Bool {
@@ -517,6 +751,7 @@ private func runProcess(path: String, args: [String] = []) -> String? {
 internal class SMARTReader: Reader<Disks> {
     private let readLock = NSLock()
     private let list = Disks()
+    private var daSession: DASession? = DASessionCreate(kCFAllocatorDefault)
     
     private var SMART: Bool {
         Store.shared.bool(key: "\(ModuleType.disk.stringValue)_SMART", defaultValue: true)
@@ -544,39 +779,36 @@ internal class SMARTReader: Reader<Disks> {
             return
         }
         
-        guard let session = DASessionCreate(kCFAllocatorDefault) else {
+        guard let resolved = resolveDisks(for: paths, session: &self.daSession) else {
             error("cannot create a DASessionCreate()", log: self.log)
             return
         }
         
         var active: [String] = []
-        for url in paths {
-            if url.pathComponents.count == 1 || (url.pathComponents.count > 1 && url.pathComponents[1] == "Volumes") {
-                if let disk = DADiskCreateFromVolumePath(kCFAllocatorDefault, session, url as CFURL) {
-                    if let diskName = DADiskGetBSDName(disk) {
-                        let BSDName: String = String(cString: diskName)
-                        active.append(BSDName)
-                        
-                        if let d = self.list.first(where: { $0.BSDName == BSDName}), let idx = self.list.index(where: { $0.BSDName == BSDName}) {
-                            if d.removable && !removableState {
-                                self.list.remove(at: idx)
-                                continue
-                            }
-                            
-                            if driveIdentityChanged(d, url, disk) {
-                                self.list.remove(at: idx)
-                            } else {
-                                self.list.updateSMARTData(idx, smart: self.getSMARTDetails(for: BSDName))
-                                continue
-                            }
-                        }
-                        
-                        if var d = driveDetails(disk, removableState: removableState) {
-                            d.smart = self.getSMARTDetails(for: BSDName)
-                            self.list.append(d)
-                            self.list.sort()
-                        }
+        for (url, disk) in resolved {
+            guard let disk else { continue }
+            if let diskName = DADiskGetBSDName(disk) {
+                let BSDName: String = String(cString: diskName)
+                active.append(BSDName)
+                
+                if let d = self.list.first(where: { $0.BSDName == BSDName}), let idx = self.list.index(where: { $0.BSDName == BSDName}) {
+                    if d.removable && !removableState {
+                        self.list.remove(at: idx)
+                        continue
                     }
+                    
+                    if driveIdentityChanged(d, url, disk) {
+                        self.list.remove(at: idx)
+                    } else {
+                        self.list.updateSMARTData(idx, smart: self.getSMARTDetails(for: BSDName))
+                        continue
+                    }
+                }
+                
+                if var d = driveDetails(disk, removableState: removableState) {
+                    d.smart = self.getSMARTDetails(for: BSDName)
+                    self.list.append(d)
+                    self.list.sort()
                 }
             }
         }
