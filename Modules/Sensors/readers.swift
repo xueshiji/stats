@@ -160,22 +160,55 @@ internal class SensorsReader: Reader<Sensors_List> {
     
     public override func read() {
         var sensors = self.list.sensors
+        var indexByKey: [String: Int] = Dictionary(minimumCapacity: sensors.count)
+        var hidIndexByKey: [String: Int] = [:]
+        var cpuSum: Double = 0
+        var cpuCount: Int = 0
+        var cpuMax: Double? = nil
+        var gpuSum: Double = 0
+        var gpuCount: Int = 0
+        var gpuMax: Double? = nil
+        var fanCount: Int = 0
+        var fastestFan: Fan? = nil
         
         for i in sensors.indices {
-            guard sensors[i].group != .hid && !sensors[i].isComputed else { continue }
-            if !self.unknownSensorsState && sensors[i].group == .unknown { continue }
+            let s = sensors[i]
+            if indexByKey[s.key] == nil {
+                indexByKey[s.key] = i
+            }
+            if s.group == .hid {
+                if hidIndexByKey[s.key] == nil {
+                    hidIndexByKey[s.key] = i
+                }
+                continue
+            }
+            if s.isComputed { continue }
+            if !self.unknownSensorsState && s.group == .unknown { continue }
             
-            var newValue = SMC.shared.getValue(sensors[i].key) ?? 0
-            if sensors[i].type == .temperature && sensors[i].group == .CPU &&
+            var newValue = SMC.shared.getValue(s.key) ?? 0
+            if s.type == .temperature && s.group == .CPU &&
                 (newValue < 10 || newValue > 120) { // fix for m2 broken sensors
-                newValue = sensors[i].value
+                newValue = s.value
             }
             sensors[i].value = newValue
+            
+            if s.type == .temperature && s.average && newValue.isFinite {
+                if s.group == .CPU {
+                    cpuSum += newValue
+                    cpuCount += 1
+                    cpuMax = cpuMax.map { max($0, newValue) } ?? newValue
+                } else if s.group == .GPU {
+                    gpuSum += newValue
+                    gpuCount += 1
+                    gpuMax = gpuMax.map { max($0, newValue) } ?? newValue
+                }
+            } else if s.type == .fan {
+                fanCount += 1
+                if let fan = sensors[i] as? Fan, fastestFan.map({ fan.value > $0.value }) ?? true {
+                    fastestFan = fan
+                }
+            }
         }
-        
-        var cpuSensors = sensors.filter({ $0.group == .CPU && $0.type == .temperature && $0.average }).map{ $0.value }
-        var gpuSensors = sensors.filter({ $0.group == .GPU && $0.type == .temperature && $0.average }).map{ $0.value }
-        let fanSensors = sensors.filter({ $0.type == .fan && !$0.isComputed })
         
         #if arch(arm64)
         if self.HIDState {
@@ -186,88 +219,84 @@ internal class SensorsReader: Reader<Sensors_List> {
                         return
                     }
                     
-                    if let idx = sensors.firstIndex(where: { $0.group == .hid && $0.key == key }) {
+                    if let idx = hidIndexByKey[key] {
                         sensors[idx].value = value
                     }
                 }
             }
             
-            cpuSensors += sensors.filter({ $0.key.hasPrefix("pACC MTR Temp") || $0.key.hasPrefix("eACC MTR Temp") }).map{ $0.value }
-            gpuSensors += sensors.filter({ $0.key.hasPrefix("GPU MTR Temp") }).map{ $0.value }
-            
-            let socSensors = sensors.filter({ $0.key.hasPrefix("SOC MTR Temp") }).map{ $0.value }
-            if !socSensors.isEmpty {
-                if let idx = sensors.firstIndex(where: { $0.key == "Average SOC" }) {
-                    sensors[idx].value = socSensors.reduce(0, +) / Double(socSensors.count)
+            var socSum: Double = 0
+            var socCount: Int = 0
+            var socMax: Double? = nil
+            for i in sensors.indices {
+                let value = sensors[i].value
+                guard value.isFinite else { continue }
+                let key = sensors[i].key
+                if key.hasPrefix("pACC MTR Temp") || key.hasPrefix("eACC MTR Temp") {
+                    cpuSum += value
+                    cpuCount += 1
+                    cpuMax = cpuMax.map { max($0, value) } ?? value
+                } else if key.hasPrefix("GPU MTR Temp") {
+                    gpuSum += value
+                    gpuCount += 1
+                    gpuMax = gpuMax.map { max($0, value) } ?? value
+                } else if key.hasPrefix("SOC MTR Temp") {
+                    socSum += value
+                    socCount += 1
+                    socMax = socMax.map { max($0, value) } ?? value
                 }
-                if let max = socSensors.max() {
-                    if let idx = sensors.firstIndex(where: { $0.key == "Hottest SOC" }) {
-                        sensors[idx].value = max
-                    }
+            }
+            if socCount > 0 {
+                if let idx = indexByKey["Average SOC"] {
+                    sensors[idx].value = socSum / Double(socCount)
+                }
+                if let socMax, let idx = indexByKey["Hottest SOC"] {
+                    sensors[idx].value = socMax
                 }
             }
         }
         
         if let (cpu, gpu, ane, ram, pci) = self.IOSensors() {
-            if let idx = sensors.firstIndex(where: { $0.key == "CPU Power" }) {
-                sensors[idx].value = cpu
-            }
-            if let idx = sensors.firstIndex(where: { $0.key == "GPU Power" }) {
-                sensors[idx].value = gpu
-            }
-            if let idx = sensors.firstIndex(where: { $0.key == "ANE Power" }) {
-                sensors[idx].value = ane
-            }
-            if let idx = sensors.firstIndex(where: { $0.key == "RAM Power" }) {
-                sensors[idx].value = ram
-            }
-            if let idx = sensors.firstIndex(where: { $0.key == "PCI Power" }) {
-                sensors[idx].value = pci
-            }
+            if let idx = indexByKey["CPU Power"] { sensors[idx].value = cpu }
+            if let idx = indexByKey["GPU Power"] { sensors[idx].value = gpu }
+            if let idx = indexByKey["ANE Power"] { sensors[idx].value = ane }
+            if let idx = indexByKey["RAM Power"] { sensors[idx].value = ram }
+            if let idx = indexByKey["PCI Power"] { sensors[idx].value = pci }
         }
         #endif
         
-        if !cpuSensors.isEmpty {
-            if let idx = sensors.firstIndex(where: { $0.key == "Average CPU" }) {
-                sensors[idx].value = cpuSensors.reduce(0, +) / Double(cpuSensors.count)
+        if cpuCount > 0 {
+            if let idx = indexByKey["Average CPU"] {
+                sensors[idx].value = cpuSum / Double(cpuCount)
             }
-            if let max = cpuSensors.max() {
-                if let idx = sensors.firstIndex(where: { $0.key == "Hottest CPU" }) {
-                    sensors[idx].value = max
-                }
+            if let cpuMax, let idx = indexByKey["Hottest CPU"] {
+                sensors[idx].value = cpuMax
             }
         }
-        if !gpuSensors.isEmpty {
-            if let idx = sensors.firstIndex(where: { $0.key == "Average GPU" }) {
-                sensors[idx].value = gpuSensors.reduce(0, +) / Double(gpuSensors.count)
+        if gpuCount > 0 {
+            if let idx = indexByKey["Average GPU"] {
+                sensors[idx].value = gpuSum / Double(gpuCount)
             }
-            if let max = gpuSensors.max() {
-                if let idx = sensors.firstIndex(where: { $0.key == "Hottest GPU" }) {
-                    sensors[idx].value = max
-                }
+            if let gpuMax, let idx = indexByKey["Hottest GPU"] {
+                sensors[idx].value = gpuMax
             }
         }
-        if !fanSensors.isEmpty && fanSensors.count > 1 {
-            if let f = fanSensors.max(by: { $0.value < $1.value }) as? Fan {
-                if let idx = sensors.firstIndex(where: { $0.key == "Fastest fan" }) {
-                    if var fan = sensors[idx] as? Fan {
-                        fan.value = f.value
-                        fan.minSpeed = f.minSpeed
-                        fan.maxSpeed = f.maxSpeed
-                        sensors[idx] = fan
-                    }
-                }
-            }
+        if fanCount > 1, let f = fastestFan, let idx = indexByKey["Fastest fan"], var fan = sensors[idx] as? Fan {
+            fan.value = f.value
+            fan.minSpeed = f.minSpeed
+            fan.maxSpeed = f.maxSpeed
+            sensors[idx] = fan
         }
         
-        if let PSTRSensor = sensors.first(where: { $0.key == "PSTR"}), PSTRSensor.value > 0 {
+        if let pstrIdx = indexByKey["PSTR"], sensors[pstrIdx].value > 0 {
+            let pstrValue = sensors[pstrIdx].value
             let now = ProcessInfo.processInfo.systemUptime
             let sinceLastRead = now - self.lastRead
             let sinceFirstRead = now - self.firstRead
             
-            if let totalIdx = sensors.firstIndex(where: {$0.key == "Total System Consumption"}), sinceLastRead > 0 {
-                sensors[totalIdx].value += PSTRSensor.value * sinceLastRead / 3600
-                if let avgIdx = sensors.firstIndex(where: {$0.key == "Average System Total"}), sinceFirstRead > 0 {
+            if let totalIdx = indexByKey["Total System Consumption"], sinceLastRead > 0 {
+                sensors[totalIdx].value += pstrValue * sinceLastRead / 3600
+                if let avgIdx = indexByKey["Average System Total"], sinceFirstRead > 0 {
                     sensors[avgIdx].value = sensors[totalIdx].value * 3600 / sinceFirstRead
                 }
             }
@@ -276,20 +305,19 @@ internal class SensorsReader: Reader<Sensors_List> {
         }
         
         // cut off low dc in voltage
-        if let idx = sensors.firstIndex(where: { $0.key == "VD0R" }), sensors[idx].value < 0.4 {
+        if let idx = indexByKey["VD0R"], sensors[idx].value < 0.4 {
             sensors[idx].value = 0
         }
         // cut off low dc in current
-        if let idx = sensors.firstIndex(where: { $0.key == "ID0R" }), sensors[idx].value < 0.05 {
+        if let idx = indexByKey["ID0R"], sensors[idx].value < 0.05 {
             sensors[idx].value = 0
         }
         
-        let updated = Dictionary(sensors.map{ ($0.key, $0) }, uniquingKeysWith: { (first, _) in first })
         self.list.update { current in
             var list = current
             for i in list.indices {
-                if let sensor = updated[list[i].key] {
-                    list[i] = sensor
+                if let idx = indexByKey[list[i].key] {
+                    list[i] = sensors[idx]
                 }
             }
             return list
