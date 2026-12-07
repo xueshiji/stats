@@ -11,6 +11,7 @@
 
 import Cocoa
 import Kit
+import IOKit.pwr_mgt
 
 internal class LoadReader: Reader<CPU_Load> {
     private var cpuInfo: processor_info_array_t!
@@ -547,40 +548,20 @@ public class LimitReader: Reader<CPU_Limit> {
     private var limits: CPU_Limit = CPU_Limit()
     
     public override func read() {
-        let task = Process()
-        task.executableURL = URL(fileURLWithPath: "/usr/bin/pmset")
-        task.arguments = ["-g", "therm"]
-        
-        let outputPipe = Pipe()
-        defer {
-            outputPipe.fileHandleForReading.closeFile()
-        }
-        task.standardOutput = outputPipe
-        
-        do {
-            try task.run()
-        } catch let err {
-            error("error read pmset: \(err.localizedDescription)", log: self.log)
+        var status: Unmanaged<CFDictionary>?
+        guard IOPMCopyCPUPowerStatus(&status) == kIOReturnSuccess,
+              let dict = status?.takeRetainedValue() as? [String: Any] else {
             return
         }
         
-        let outputData = outputPipe.fileHandleForReading.readDataToEndOfFile()
-        guard let str = String(data: outputData, encoding: .utf8) else { return }
-        var lines = str.split(separator: "\n")
-        guard lines.count > 3 else { return }
-        lines.removeFirst(3)
-        
-        lines.forEach { (line: Substring) in
-            guard let value = Int(line.components(separatedBy: CharacterSet.decimalDigits.inverted).joined()) else {
-                return
-            }
-            if line.contains("Scheduler") {
-                self.limits.scheduler = value
-            } else if line.contains("CPUs") {
-                self.limits.cpus = value
-            } else if line.contains("Speed") {
-                self.limits.speed = value
-            }
+        if let value = dict[kIOPMCPUPowerLimitSchedulerTimeKey] as? Int {
+            self.limits.scheduler = value
+        }
+        if let value = dict[kIOPMCPUPowerLimitProcessorCountKey] as? Int {
+            self.limits.cpus = value
+        }
+        if let value = dict[kIOPMCPUPowerLimitProcessorSpeedKey] as? Int {
+            self.limits.speed = value
         }
         
         self.callback(self.limits)
@@ -596,42 +577,12 @@ public class AverageLoadReader: Reader<CPU_AverageLoad> {
     }
     
     public override func read() {
-        let task = Process()
-        task.executableURL = URL(fileURLWithPath: "/usr/bin/uptime")
+        var loads: [Double] = [0, 0, 0]
+        guard getloadavg(&loads, 3) == 3 else { return }
         
-        let outputPipe = Pipe()
-        defer {
-            outputPipe.fileHandleForReading.closeFile()
-        }
-        task.standardOutput = outputPipe
-        
-        do {
-            try task.run()
-        } catch let err {
-            error("error read uptime: \(err.localizedDescription)", log: self.log)
-            return
-        }
-        
-        let outputData = outputPipe.fileHandleForReading.readDataToEndOfFile()
-        guard let raw = String(data: outputData, encoding: .utf8), let line = raw.split(separator: "\n").first else {
-            return
-        }
-        
-        let str = line.trimmingCharacters(in: .whitespaces)
-        let strFind = str.findAndCrop(pattern: "(\\d+(.|,)\\d+ *){3}$")
-        let strArr = strFind.cropped.split(separator: " ")
-        guard strArr.count == 3 else { return }
-        
-        var list: [Double] = []
-        strArr.forEach { (n: Substring) in
-            let value = Double(n.replacingOccurrences(of: ",", with: ".")) ?? 0
-            list.append(value)
-        }
-        guard list.count == 3 else { return }
-        
-        self.load.load1 = list[0]
-        self.load.load5 = list[1]
-        self.load.load15 = list[2]
+        self.load.load1 = loads[0].rounded(toPlaces: 2)
+        self.load.load5 = loads[1].rounded(toPlaces: 2)
+        self.load.load15 = loads[2].rounded(toPlaces: 2)
         
         self.callback(self.load)
     }
